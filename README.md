@@ -24,7 +24,7 @@ v 0.2
 - [x] All sounds added (unit voices, shots, blows)
 - [x] Combat special effects (die animations, blows)
 - [ ] Basic menu and game ui added (units roaster, radar, new game, save / load)
-- [ ] Advanced mechanics (carryall, units deployment)
+- [x] Advanced mechanics (carryall, units deployment)
 - [ ] Pre-builded binary and hosted web demo created
 
 v 0.3
