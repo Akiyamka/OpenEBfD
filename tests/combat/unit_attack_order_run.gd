@@ -23,6 +23,21 @@ const ATInfantryModelScene := preload("res://assets/converted/models/AT_inf_H0/A
 const ATMongooseModelScene := preload("res://assets/converted/models/AT_mongoose_H0/AT_mongoose_H0.scn")
 const ATMinotaurusModelScene := preload("res://assets/converted/models/AT_minotaurus_H0/AT_minotaurus_H0.scn")
 const HKInkVineModelScene := preload("res://assets/converted/models/HK_Inkvine_H0/HK_Inkvine_H0.scn")
+const HKBuzzsawModelScene := preload("res://assets/converted/models/HK_buzzsaw_H0/HK_buzzsaw_H0.scn")
+const HKFlameModelScene := preload("res://assets/converted/models/HK_flame_H0/HK_flame_H0.scn")
+const HKDevastatorModelScene := preload(
+	"res://assets/converted/models/HK_devastator_H0/HK_devastator_H0.scn"
+)
+
+var _frozen_head_combat: GDScript
+
+
+class OrderedAirTarget extends Doubles.PhysicsCombatTarget:
+	func combat_armour_type() -> StringName:
+		return &"Aircraft"
+
+	func combat_is_airborne() -> bool:
+		return true
 
 
 ## Stands in for a cliff face or rock shoulder: static geometry on the terrain
@@ -135,6 +150,18 @@ func _initialize() -> void:
 	await process_frame
 	await physics_frame
 	_run_case("unit attack orders validate targets, fire, and pursue", _test_unit_attack_order)
+	_run_case("ordered side guns use the stored hull root and fixed sector tolerance",
+		_test_ordered_side_sector_selection)
+	_run_case("ordered side guns leave the other weapon's nearby target intact",
+		_test_ordered_secondary_fire)
+	_run_case("a close seam order owns the selected gun ahead of nearby acquisition",
+		_test_close_seam_selected_target)
+	_run_case("ordered leader filters and authored-index ties are deterministic",
+		_test_ordered_synthetic_selection)
+	_run_case("far dead-ahead orders hold their selected side gun through approach",
+		_test_far_dead_ahead_tracking)
+	_run_case("a Mongoose side order turns its gun with the hull held",
+		_test_mongoose_side_tracking)
 	_run_case("Ink Vine repeats fire while its attack order remains active", _test_ink_vine_refire)
 	_run_case("attack pursuit backs rejected firing positions toward the unit", _test_rejected_attack_perch)
 	_run_case("pursuit enters a stable firing range", _test_far_attack_pursuit)
@@ -177,6 +204,614 @@ func _initialize() -> void:
 	_run_case("combat line grid closed rectangles cover rounded lower edges", _test_combat_line_rect)
 	_run_case("combat line grid walk terminates and covers boundary strips", _test_combat_line_grid_boundaries)
 	_finish("Unit attack order tests")
+
+
+func _sector_oracle(turret, point: Vector3, origin: Vector3, tolerance: float) -> bool:
+	var emission: Dictionary = turret.peek_emission()
+	var forward: Vector3 = emission["direction"]
+	var to_point := point - origin
+	var target_yaw: float = turret.current_yaw + angle_difference(
+		atan2(forward.x, forward.z), atan2(to_point.x, to_point.z)
+	)
+	var allowed: float = turret._clamp_rule_angle(
+		target_yaw, turret._yaw_config(), &"minimum_yaw", &"maximum_yaw"
+	)
+	return absf(angle_difference(target_yaw, allowed)) <= tolerance
+
+
+func _install_frozen_head_combat(unit) -> RefCounted:
+	if _frozen_head_combat == null:
+		_frozen_head_combat = GDScript.new()
+		_frozen_head_combat.source_code = FileAccess.get_file_as_string(
+			"res://tests/combat/support/ap14_head_unit_combat.gd.txt"
+		)
+		_expect(_frozen_head_combat.reload() == OK,
+			"the frozen pre-AP14 combat module must compile as the positive control")
+	var baseline = _frozen_head_combat.new()
+	baseline.configure(unit)
+	return baseline
+
+
+func _pivot_clamp_error(turret, point: Vector3) -> float:
+	var emission: Dictionary = turret.peek_emission()
+	var forward: Vector3 = emission["direction"]
+	var to_point: Vector3 = point - turret._aim_origin()
+	var wanted: float = turret.current_yaw + angle_difference(
+		atan2(forward.x, forward.z), atan2(to_point.x, to_point.z)
+	)
+	var allowed: float = turret._clamp_rule_angle(
+		wanted, turret._yaw_config(), &"minimum_yaw", &"maximum_yaw"
+	)
+	return absf(rad_to_deg(angle_difference(wanted, allowed)))
+
+
+func _test_ordered_side_sector_selection() -> void:
+	for spec in [
+		[&"HKBuzzsaw", HKBuzzsawModelScene],
+		[&"HKFlame", HKFlameModelScene],
+	]:
+		var unit = UnitScene.instantiate()
+		unit.config_id = spec[0]
+		root.add_child(unit)
+		unit.replace_visual_scene(spec[1])
+		var turrets: Array = unit.combat_turrets.duplicate()
+		turrets.sort_custom(func(a, b): return a.weapon_index() < b.weapon_index())
+		_expect(turrets.size() == 2, "the side-sector fixture must have two guns")
+		var root_position: Vector3 = unit.combat_range_origin()
+		_expect(root_position.distance_to(unit.simulation_position()) < 0.00001,
+			"the selection oracle must use the stored unit root")
+		var expected_offset := 1.0 if spec[0] == &"HKBuzzsaw" else 1.35
+		for turret in turrets:
+			var pivot: Vector3 = turret._aim_origin() - root_position
+			_expect(absf(Vector2(pivot.x, pivot.z).length() - expected_offset) < 0.35,
+				"side-gun pivots must have the authored lateral offset")
+			_expect(turret.has_independent_yaw(), "both side guns need authored yaw travel")
+		var forward: Vector3 = -unit.global_basis.z
+		forward.y = 0.0
+		forward = forward.normalized()
+		for distance in [3.0, 6.0, 12.0, 40.0]:
+			var point: Vector3 = root_position + forward * distance
+			var chosen := -1
+			for turret in turrets:
+				if not is_inf(turret.ordered_tracking_yaw(point)) and chosen < 0:
+					chosen = turret.weapon_index()
+			_expect(chosen == 0, "dead ahead must select authored gun zero")
+			if distance == 6.0:
+				for turret in turrets:
+					_expect(turret.can_target(point),
+						"both side guns must accept a ground target type")
+					_expect(not _sector_oracle(turret, point, turret._aim_origin(), 0.00001),
+						"the old pivot and near-zero tolerance must reject dead ahead")
+					_expect(not _sector_oracle(turret, point, turret._aim_origin(), deg_to_rad(1.0)),
+						"the old offset-pivot rule must reject both guns at six units")
+				_expect(_pivot_clamp_error(turrets[0], point) > 5.0,
+					"one-degree selection may still clamp pivot-relative yaw at the authored stop")
+		if spec[0] == &"HKBuzzsaw":
+			var seam: Vector3 = root_position \
+				+ forward.rotated(Vector3.UP, deg_to_rad(0.75)) * 6.0
+			_expect(not _sector_oracle(turrets[0], seam, root_position, 0.00001) \
+				and not _sector_oracle(turrets[1], seam, root_position, 0.00001),
+				"the measured +0.75-degree point must lie in the zero-tolerance seam")
+			_expect(not is_inf(turrets[0].ordered_tracking_yaw(seam)),
+				"fixed one-degree tolerance must close the Buzzsaw seam")
+			var left: Vector3 = root_position \
+				+ forward.rotated(Vector3.UP, deg_to_rad(4.0)) * 40.0
+			_expect(not _sector_oracle(turrets[0], left, root_position, deg_to_rad(1.0)) \
+				and _sector_oracle(turrets[0], left, root_position, deg_to_rad(5.0)) \
+				and not is_inf(turrets[1].ordered_tracking_yaw(left)),
+				"one degree must select Left where five degrees would select clamped Right")
+			var selected_left := -1
+			for turret in turrets:
+				if selected_left < 0 and not is_inf(turret.ordered_tracking_yaw(left)):
+					selected_left = turret.weapon_index()
+			_expect(selected_left == 1,
+				"production must choose Left at +4 degrees, ahead of the 5-degree Right")
+			_expect(_pivot_clamp_error(turrets[1], left) \
+				< _pivot_clamp_error(turrets[0], left),
+				"the selected Left gun must have less pivot clamp error than Right")
+		unit.free()
+
+
+func _secondary_arm(
+		unit_id: StringName, model: PackedScene, ordered_local: Vector3,
+		other_local: Vector3, airborne: bool, reversed_array: bool, with_order: bool,
+		control_weapon_index := -1, tick_count := 200, head_control := false,
+		move_after125 := false, freeze_hull := false
+	) -> Dictionary:
+	var unit = UnitScene.instantiate()
+	unit.config_id = unit_id
+	unit.owner_player_id = 1
+	root.add_child(unit)
+	var baseline = _install_frozen_head_combat(unit) if head_control else null
+	unit.replace_visual_scene(model)
+	if freeze_hull:
+		unit.turn_rate = 0.0
+	if reversed_array:
+		unit.combat_turrets.reverse()
+	var turrets: Array = unit.combat_turrets.duplicate()
+	turrets.sort_custom(func(a, b): return a.weapon_index() < b.weapon_index())
+	var emission: Dictionary = turrets[0].peek_emission()
+	var direction: Vector3 = emission["direction"]
+	var basis := Basis(Vector3.UP, atan2(direction.x, direction.z))
+	var order_point: Vector3 = unit.simulation_position() + basis * ordered_local
+	var other_point: Vector3 = unit.simulation_position() + basis * other_local
+	var ordered = OrderedAirTarget.new(order_point) if airborne \
+		else Doubles.PhysicsCombatTarget.new(order_point)
+	ordered.owner_player_id = 2
+	root.add_child(ordered)
+	var other := Doubles.PhysicsCombatTarget.new(other_point)
+	other.owner_player_id = 2
+	root.add_child(other)
+	other.add_to_group(&"sim_units")
+	var shots: Dictionary = {}
+	unit.weapon_fired.connect(func(projectiles: Array, target: Variant, weapon_index: int) -> void:
+		var key := "%d:%s" % [weapon_index, "ordered" if target == ordered else \
+			"other" if target == other else "unknown"]
+		shots[key] = int(shots.get(key, 0)) + 1
+		for projectile in projectiles:
+			if is_instance_valid(projectile):
+				projectile.free()
+	)
+	var initial_cycle: Dictionary = {}
+	var initial_draws: Dictionary = {}
+	var initial_range: Dictionary = {}
+	var initial_direct: Dictionary = {}
+	var initial_sector: Dictionary = {}
+	var initial_adjustment: Dictionary = {}
+	var initial_other_sector: Dictionary = {}
+	var initial_other_range: Dictionary = {}
+	for turret in turrets:
+		initial_cycle[turret.weapon_index()] = turret._idle_scan_next_cycle
+		initial_draws[turret.weapon_index()] = turret._idle_scan_rng.draw_count
+		initial_range[turret.weapon_index()] = turret.target_range(ordered)
+		initial_direct[turret.weapon_index()] = not turret.requires_hull_turn_for(order_point)
+		initial_sector[turret.weapon_index()] = not is_inf(
+			turret.ordered_tracking_yaw(order_point))
+		initial_adjustment[turret.weapon_index()] = absf(
+			turret.hull_yaw_adjustment_for(order_point))
+		initial_other_sector[turret.weapon_index()] = not is_inf(
+			turret.ordered_tracking_yaw(other_point))
+		initial_other_range[turret.weapon_index()] = turret.target_range(other)
+	if with_order:
+		_expect(baseline.command_attack(ordered) if head_control else unit.command_attack(ordered),
+			"the real secondary-fire order must be accepted")
+	elif control_weapon_index >= 0:
+		unit.combat()._set_weapon_target(control_weapon_index, other)
+	var midpoint: Dictionary = {}
+	var first_yaw: Dictionary = {}
+	for tick in tick_count:
+		if move_after125 and tick == 125:
+			var toward_order: Vector3 = order_point - unit.simulation_position()
+			unit.set_simulation_position(
+				unit.simulation_position() + toward_order.normalized() * 8.0
+			)
+		unit.sim_tick()
+		if head_control:
+			baseline.advance(0.04)
+		else:
+			unit.sim_tick_combat()
+		unit._process(0.04)
+		if tick == 0:
+			for turret in turrets:
+				first_yaw[turret.weapon_index()] = turret.current_yaw
+		if tick == 124:
+			var missile_direction: Vector3 = turrets[1].peek_emission()["direction"]
+			var to_order: Vector3 = order_point - turrets[1]._aim_origin()
+			midpoint = {
+				"error": absf(rad_to_deg(angle_difference(
+					atan2(missile_direction.x, missile_direction.z),
+					atan2(to_order.x, to_order.z)
+				))),
+				"cycle": turrets[1]._idle_scan_next_cycle - int(initial_cycle[1]),
+				"draws": turrets[1]._idle_scan_rng.draw_count - int(initial_draws[1]),
+			}
+	var states: Dictionary = {}
+	for turret in turrets:
+		var index: int = turret.weapon_index()
+		states[index] = {
+			"can": turret.can_target(ordered),
+			"range": turret.target_range(ordered),
+			"turns": turret.has_independent_yaw(),
+			"sector": not is_inf(turret.ordered_tracking_yaw(order_point)),
+			"cycle": turret._idle_scan_next_cycle - int(initial_cycle[index]),
+			"draws": turret._idle_scan_rng.draw_count - int(initial_draws[index]),
+			"yaw": turret.current_yaw,
+		}
+	var result := {"states": states, "shots": shots.duplicate(),
+		"initial_range": initial_range, "initial_direct": initial_direct,
+		"initial_sector": initial_sector, "initial_adjustment": initial_adjustment,
+		"initial_other_sector": initial_other_sector,
+		"initial_other_range": initial_other_range,
+		"hull": unit.global_rotation.y, "midpoint": midpoint, "first_yaw": first_yaw}
+	ordered.free()
+	other.free()
+	if head_control:
+		baseline.dispose()
+	unit.free()
+	return result
+
+
+func _test_ordered_secondary_fire() -> void:
+	for layout in [
+		[Vector3(-5.0, 0.0, 5.0), Vector3(5.0, 0.0, 5.0), 0, 1],
+		[Vector3(5.0, 0.0, 5.0), Vector3(-5.0, 0.0, 5.0), 1, 0],
+	]:
+		var normal := _secondary_arm(
+			&"HKBuzzsaw", HKBuzzsawModelScene, layout[0], layout[1], false, false, true
+		)
+		var reverse := _secondary_arm(
+			&"HKBuzzsaw", HKBuzzsawModelScene, layout[0], layout[1], false, true, true
+		)
+		var no_order := _secondary_arm(
+			&"HKBuzzsaw", HKBuzzsawModelScene, layout[0], layout[1], false, false, false,
+			layout[3]
+		)
+		var leader: int = layout[2]
+		var secondary: int = layout[3]
+		_expect(bool(normal["states"][leader]["can"]) \
+			and bool(normal["states"][secondary]["can"]),
+			"both Buzzsaw guns must be type-compatible with the ordered ground target")
+		_expect(bool(normal["states"][leader]["sector"]) \
+			and not bool(normal["states"][secondary]["sector"]),
+			"only the ordered-sector Buzzsaw gun may lead")
+		_expect(int(normal["states"][leader]["cycle"]) == 0 \
+			and int(normal["states"][leader]["draws"]) == 0,
+			"the selected Buzzsaw gun must not idle scan")
+		_expect(int(no_order["shots"].get("%d:other" % secondary, 0)) == 5 \
+			and int(normal["shots"].get("%d:other" % secondary, 0)) == 5,
+			"the other Buzzsaw gun must retain five shots; HEAD-style=%s order=%s" \
+				% [no_order["shots"], normal["shots"]])
+		_expect(normal == reverse,
+			"reversing the turret array must preserve per-weapon pose, shots and scan state")
+	var air := _secondary_arm(
+		&"HKDevastator", HKDevastatorModelScene,
+		Vector3(0.0, 3.0, 12.0), Vector3(2.0, 0.0, 10.0), true, false, true
+	)
+	var air_control := _secondary_arm(
+		&"HKDevastator", HKDevastatorModelScene,
+		Vector3(0.0, 3.0, 12.0), Vector3(2.0, 0.0, 10.0), true, false, false, 0
+	)
+	_expect(not bool(air["states"][0]["can"]) \
+		and bool(air["states"][1]["can"]) and bool(air["states"][1]["sector"]),
+		"Devastator air order must select turning missile, not ground plasma")
+	_expect(int(air["states"][1]["cycle"]) == 0 \
+		and int(air["states"][1]["draws"]) == 0,
+		"the ordered Devastator missile must not scan")
+	_expect(int(air_control["shots"].get("0:other", 0)) == 8 \
+		and int(air["shots"].get("0:other", 0)) == 8,
+		"fixed plasma must retain eight nearby-ground shots; control=%s order=%s" \
+			% [air_control["shots"], air["shots"]])
+	var ground := _secondary_arm(
+		&"HKDevastator", HKDevastatorModelScene,
+		Vector3(17.0, 0.0, 17.0), Vector3(2.0, 0.0, 10.0),
+		false, false, true, -1, 200, false, true
+	)
+	var ground_head := _secondary_arm(
+		&"HKDevastator", HKDevastatorModelScene,
+		Vector3(17.0, 0.0, 17.0), Vector3(2.0, 0.0, 10.0),
+		false, false, true, -1, 200, true, true
+	)
+	_expect(bool(ground["states"][0]["can"]) and bool(ground["states"][1]["can"]) \
+		and not bool(ground["states"][0]["turns"]) \
+		and bool(ground["states"][1]["turns"]),
+		"both Devastator weapons hit ground, but only the missile turns independently")
+	_expect(int(ground["initial_range"][0]) == CombatTurretScript.TargetRange.TOO_FAR \
+		and int(ground["initial_range"][1]) == CombatTurretScript.TargetRange.TOO_FAR,
+		"the ground order must begin beyond both weapons' reach")
+	_expect(bool(ground["states"][1]["sector"]) and ground["midpoint"]["error"] < 3.0,
+		"the turning missile must follow a distant ground order by tick 125")
+	_expect(int(ground["midpoint"]["cycle"]) == 0 \
+		and int(ground["midpoint"]["draws"]) == 0,
+		"the selected ground-order missile must not idle scan")
+	_expect(float(ground_head["midpoint"]["error"]) > 35.0 \
+		and float(ground_head["midpoint"]["error"]) < 50.0 \
+		and int(ground_head["midpoint"]["cycle"]) == 2 \
+		and int(ground_head["midpoint"]["draws"]) == 3,
+		"frozen HEAD missile must be about 41 degrees off with two cycles/three draws")
+	_expect(int(ground_head["shots"].get("0:ordered", 0)) == 4 \
+		and int(ground["shots"].get("0:ordered", 0)) == 4 \
+		and is_equal_approx(float(ground_head["hull"]), float(ground["hull"])),
+		"fixed plasma must retain HEAD's nonzero ground shots, target and hull")
+
+
+func _test_close_seam_selected_target() -> void:
+	var seam_x := 6.0 * tan(deg_to_rad(0.75))
+	var result := _secondary_arm(
+		&"HKBuzzsaw", HKBuzzsawModelScene,
+		Vector3(seam_x, 0.0, 6.0), Vector3(-5.0, 0.0, 5.0),
+		false, false, true, -1, 200, false, false, true
+	)
+	_expect(bool(result["initial_sector"][0]) \
+		and result["initial_range"][0] == CombatTurretScript.TargetRange.IN_RANGE \
+		and not bool(result["initial_direct"][0]) \
+		and float(result["initial_adjustment"][1]) \
+		< float(result["initial_adjustment"][0]) \
+		and bool(result["initial_other_sector"][0]) \
+		and result["initial_other_range"][0] == CombatTurretScript.TargetRange.IN_RANGE,
+		"close seam must select index zero while index one owns the hull correction: %s" \
+		% result)
+	_expect(int(result["shots"].get("0:other", 0)) == 0,
+		"selected close-seam gun must hold the order ahead of nearby acquisition: %s" \
+		% result)
+
+
+func _synthetic_selection_arm(mode: String, reverse_array: bool) -> Dictionary:
+	var unit = UnitScene.instantiate()
+	unit.config_id = &"HKBuzzsaw"
+	unit.owner_player_id = 1
+	root.add_child(unit)
+	unit.replace_visual_scene(HKBuzzsawModelScene)
+	var turrets: Array = unit.combat_turrets.duplicate()
+	turrets.sort_custom(func(a, b): return a.weapon_index() < b.weapon_index())
+	_expect(turrets.size() == 2, "synthetic selection needs both real bound side guns")
+	for turret in turrets:
+		var copies: Array[Resource] = []
+		for authored in turret.joint_configs:
+			copies.append(authored.duplicate(true))
+		turret.joint_configs = copies
+		var yaw_config: Resource = turret._yaw_config()
+		_expect(yaw_config != null, "synthetic side gun needs an authored yaw servo")
+		yaw_config.minimum_yaw = deg_to_rad(-90.0)
+		yaw_config.maximum_yaw = deg_to_rad(90.0)
+		if mode in ["fixed0", "fixed_only"] and (turret.weapon_index() == 0 \
+			or mode == "fixed_only"):
+			yaw_config.yaw_speed = 0.0
+		if mode in ["sector0", "sector_only"] and (turret.weapon_index() == 0 \
+			or mode == "sector_only"):
+			yaw_config.maximum_yaw = deg_to_rad(-10.0)
+		if mode == "type0" and turret.weapon_index() == 0:
+			turret.bullet_config = turret.bullet_config.duplicate(true)
+			turret.bullet_config.anti_ground = false
+			turret._definition_bullet = null
+	if reverse_array:
+		unit.combat_turrets.reverse()
+		var model_root: Node = unit.visual_root.get_child(0)
+		var children: Array[Node] = model_root.get_children()
+		for child in children:
+			model_root.move_child(child, 0)
+	var facing: Vector3 = turrets[0].peek_emission()["direction"]
+	facing.y = 0.0
+	var order_point: Vector3 = unit.simulation_position() \
+		+ facing.normalized().rotated(Vector3.UP, deg_to_rad(20.0)) * 40.0
+	var ordered := Doubles.PhysicsCombatTarget.new(order_point)
+	ordered.owner_player_id = 2
+	root.add_child(ordered)
+	var initial: Dictionary = {}
+	for turret in turrets:
+		var index: int = turret.weapon_index()
+		initial[index] = {
+			"emission": turret.peek_emission()["position"] - unit.simulation_position(),
+			"type": turret.can_target(ordered),
+			"turns": turret.has_independent_yaw(),
+			"sector": not is_inf(turret.ordered_tracking_yaw(order_point)),
+			"range": turret.target_range(ordered),
+		}
+	_expect(unit.command_attack(ordered), "synthetic direct order must be accepted")
+	unit.sim_tick_combat()
+	var state: Dictionary = {}
+	for turret in turrets:
+		state[turret.weapon_index()] = {
+			"yaw": turret.current_yaw,
+			"cycle": turret._idle_scan_next_cycle,
+			"draws": turret._idle_scan_rng.draw_count,
+		}
+	var result := {"initial": initial, "state": state, "order": unit.has_attack_order()}
+	ordered.free()
+	unit.free()
+	return result
+
+
+func _test_ordered_synthetic_selection() -> void:
+	for mode in ["overlap", "type0", "fixed0", "sector0", "fixed_only", "sector_only"]:
+		var normal := _synthetic_selection_arm(mode, false)
+		var reverse := _synthetic_selection_arm(mode, true)
+		_expect(normal == reverse,
+			"reversing array and bound model children must preserve per-gun state in %s" % mode)
+		_expect(bool(normal["order"]), "a synthetic no-leader arm must retain its order")
+		var first: Dictionary = normal["initial"][0]
+		var second: Dictionary = normal["initial"][1]
+		_expect(first["range"] != CombatTurretScript.TargetRange.IN_RANGE \
+			and second["range"] != CombatTurretScript.TargetRange.IN_RANGE,
+			"synthetic selection must use the unfireable direct-order route")
+		if mode == "overlap":
+			_expect(bool(first["type"]) and bool(second["type"]) \
+				and bool(first["turns"]) and bool(second["turns"]) \
+				and bool(first["sector"]) and bool(second["sector"]),
+				"both overlapping guns must independently qualify")
+		if mode == "type0":
+			_expect(not bool(first["type"]) and bool(second["type"]),
+				"index zero must be type-incompatible while index one stays compatible")
+		if mode == "fixed0":
+			_expect(not bool(first["turns"]) and bool(second["turns"]),
+				"index zero must be fixed while index one has an authored servo")
+		if mode == "sector0":
+			_expect(not bool(first["sector"]) and bool(second["sector"]),
+				"index zero must miss the ordered sector")
+		var selected := 0 if mode == "overlap" else -1 \
+			if mode in ["fixed_only", "sector_only"] else 1
+		for index in [0, 1]:
+			var state: Dictionary = normal["state"][index]
+			_expect(absf(float(state["yaw"])) > 0.001 if index == selected \
+				else int(state["cycle"]) == 1 if bool(normal["initial"][index]["turns"]) \
+				else is_zero_approx(float(state["yaw"])),
+				"only the selected authored gun may take the ordered yaw in %s" % mode)
+
+
+func _far_dead_ahead_arm(unit_id: StringName, model: PackedScene,
+		render_frames: int, with_order: bool, head_control := false) -> Dictionary:
+	var unit = UnitScene.instantiate()
+	unit.config_id = unit_id
+	unit.owner_player_id = 1
+	root.add_child(unit)
+	var baseline = _install_frozen_head_combat(unit) if head_control else null
+	unit.replace_visual_scene(model)
+	var turrets: Array = unit.combat_turrets.duplicate()
+	turrets.sort_custom(func(a, b): return a.weapon_index() < b.weapon_index())
+	var forward: Vector3 = turrets[0].peek_emission()["direction"]
+	forward.y = 0.0
+	var point: Vector3 = unit.simulation_position() + forward.normalized() * 40.0
+	var target := Doubles.PhysicsCombatTarget.new(point)
+	target.owner_player_id = 2
+	root.add_child(target)
+	unit.weapon_fired.connect(func(projectiles: Array, _target: Variant,
+			_weapon_index: int) -> void:
+		for projectile in projectiles:
+			if is_instance_valid(projectile):
+				projectile.free()
+	)
+	_expect(unit.combat_range_origin().distance_to(unit.simulation_position()) < 0.00001,
+		"the far selection root must be the stored hull position")
+	_expect(turrets[0].target_range(target) == CombatTurretScript.TargetRange.TOO_FAR,
+		"the far side-gun arm must begin beyond weapon range")
+	if with_order:
+		_expect(baseline.command_attack(target) if head_control else unit.command_attack(target),
+			"the far side-gun direct order must be accepted")
+	var initial_cycle: int = turrets[0]._idle_scan_next_cycle
+	var initial_draws: int = turrets[0]._idle_scan_rng.draw_count
+	var far_ticks := 0
+	var leader_ticks := 0
+	var old_pivot_leader_ticks := 0
+	var max_error := 0.0
+	for tick in 250:
+		unit.sim_tick()
+		if head_control:
+			baseline.advance(0.04)
+		else:
+			unit.sim_tick_combat()
+		for frame in render_frames:
+			unit._process(0.04 / float(render_frames))
+		if with_order:
+			var chosen := -1
+			for turret in turrets:
+				if chosen < 0 and not is_inf(turret.ordered_tracking_yaw(point)):
+					chosen = turret.weapon_index()
+				if _sector_oracle(turret, point, turret._aim_origin(), 0.00001):
+					old_pivot_leader_ticks += 1
+			if chosen == 0:
+				leader_ticks += 1
+			if turrets[0].target_range(target) == CombatTurretScript.TargetRange.TOO_FAR:
+				far_ticks += 1
+				var direction: Vector3 = turrets[0].peek_emission()["direction"]
+				var bearing: Vector3 = point - unit.combat_range_origin()
+				max_error = maxf(max_error, absf(rad_to_deg(angle_difference(
+					atan2(direction.x, direction.z), atan2(bearing.x, bearing.z)
+				))))
+	var states: Dictionary = {}
+	for turret in turrets:
+		states[turret.weapon_index()] = {
+			"yaw": turret.current_yaw,
+			"cycle": turret._idle_scan_next_cycle,
+			"draws": turret._idle_scan_rng.draw_count,
+		}
+	var result := {"far": far_ticks, "leaders": leader_ticks,
+		"old_pivot_leaders": old_pivot_leader_ticks, "error": max_error,
+		"cycle": turrets[0]._idle_scan_next_cycle - initial_cycle,
+		"draws": turrets[0]._idle_scan_rng.draw_count - initial_draws,
+		"states": states}
+	target.free()
+	if head_control:
+		baseline.dispose()
+	unit.free()
+	return result
+
+
+func _test_far_dead_ahead_tracking() -> void:
+	for spec in [[&"HKBuzzsaw", HKBuzzsawModelScene], [&"HKFlame", HKFlameModelScene]]:
+		var one := _far_dead_ahead_arm(spec[0], spec[1], 1, true)
+		var three := _far_dead_ahead_arm(spec[0], spec[1], 3, true)
+		var scan := _far_dead_ahead_arm(spec[0], spec[1], 1, false)
+		var head := _far_dead_ahead_arm(spec[0], spec[1], 1, true, true)
+		_expect(int(one["far"]) > 0 and int(one["leaders"]) == 250 \
+			and int(one["old_pivot_leaders"]) == 0,
+			"the stored-root side gun must lead on all 250 approach ticks")
+		_expect(int(one["cycle"]) == 0 and int(one["draws"]) == 0,
+			"the far direct-order leader must never make an idle-scan draw")
+		_expect(int(scan["cycle"]) > 0 and int(scan["draws"]) > 0,
+			"the same gun must draw in automatic search mode")
+		var expected_head_cycles := 1 if spec[0] == &"HKBuzzsaw" else 2
+		var expected_head_draws := 1 if spec[0] == &"HKBuzzsaw" else 3
+		_expect(int(head["cycle"]) == expected_head_cycles \
+			and int(head["draws"]) == expected_head_draws,
+			"frozen HEAD must make its measured far-order scan cycles and draws")
+		_expect(head["states"][1] == one["states"][1],
+			"the nonselected side gun must retain HEAD's pose and scan audit")
+		_expect(one == three,
+			"one and three render frames per tick must preserve each gun's tick state")
+		if spec[0] == &"HKBuzzsaw":
+			_expect(float(one["error"]) <= 4.7,
+				"Buzzsaw world heading must track on TOO_FAR approach ticks")
+
+
+func _mongoose_side_arm(with_order: bool, head_control := false) -> Dictionary:
+	var unit = UnitScene.instantiate()
+	unit.config_id = &"ATMongoose"
+	unit.owner_player_id = 1
+	root.add_child(unit)
+	var baseline = _install_frozen_head_combat(unit) if head_control else null
+	unit.replace_visual_scene(ATMongooseModelScene)
+	unit.turn_rate = 0.0
+	unit.sync_active_turret_weapons()
+	var turret = unit.combat_turrets[0]
+	_expect(turret.has_independent_yaw(), "the Mongoose needs its real independent gun")
+	var forward: Vector3 = turret.peek_emission()["direction"]
+	forward.y = 0.0
+	var point: Vector3 = unit.simulation_position() \
+		+ forward.normalized().rotated(Vector3.UP, deg_to_rad(60.0)) * 25.0
+	var target := Doubles.PhysicsCombatTarget.new(point)
+	target.owner_player_id = 2
+	root.add_child(target)
+	_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_FAR,
+		"the Mongoose side target must begin beyond gun range")
+	var initial_hull: float = unit.global_rotation.y
+	if with_order:
+		_expect(baseline.command_attack(target) if head_control else unit.command_attack(target),
+			"the Mongoose must accept the side order")
+	var snapshots: Dictionary = {}
+	for tick in 100:
+		unit.sim_tick()
+		if head_control:
+			baseline.advance(0.04)
+		else:
+			unit.sim_tick_combat()
+		unit._process(0.04)
+		if tick in [74, 99]:
+			var direction: Vector3 = turret.peek_emission()["direction"]
+			var bearing: Vector3 = point - turret._aim_origin()
+			snapshots[tick + 1] = {
+				"error": absf(rad_to_deg(angle_difference(
+					atan2(direction.x, direction.z), atan2(bearing.x, bearing.z)
+				))),
+				"hull": unit.global_rotation.y,
+				"cycle": turret._idle_scan_next_cycle,
+				"draws": turret._idle_scan_rng.draw_count,
+			}
+	var result := {"initial_hull": initial_hull, "snapshots": snapshots}
+	target.free()
+	if head_control:
+		baseline.dispose()
+	unit.free()
+	return result
+
+
+func _test_mongoose_side_tracking() -> void:
+	var ordered := _mongoose_side_arm(true)
+	var scan := _mongoose_side_arm(false)
+	var head := _mongoose_side_arm(true, true)
+	for tick in [75, 100]:
+		var tracked: Dictionary = ordered["snapshots"][tick]
+		var idle: Dictionary = scan["snapshots"][tick]
+		_expect(absf(angle_difference(float(tracked["hull"]),
+			float(ordered["initial_hull"]))) < 0.00001,
+			"the Mongoose hull must stay fixed with zero local turn rate")
+		_expect(float(tracked["error"]) < 5.0 and float(idle["error"]) > 30.0,
+			"the ordered gun must approach +60 degrees by tick %d; auto-search must differ" % tick)
+		_expect(float(head["snapshots"][tick]["error"]) > \
+			(55.0 if tick == 75 else 50.0),
+			"frozen HEAD must remain well off the side order at tick %d" % tick)
+		_expect(int(tracked["cycle"]) == 0 and int(tracked["draws"]) == 0,
+			"the selected Mongoose gun must not start an idle interval")
+	_expect(int(scan["snapshots"][100]["draws"]) > 0,
+		"the same Mongoose gun must draw while automatically searching")
 
 
 func _test_combat_line_grid() -> void:

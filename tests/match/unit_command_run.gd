@@ -5,11 +5,24 @@ const NavConstantsScript := preload("res://scripts/units/navigation/shared/nav_c
 const CursorManagerScript := preload("res://scripts/ui/cursor_manager.gd")
 const CommandPumpScript := preload("res://tests/match/support/command_pump.gd")
 const SimEntityRegistryScript := preload("res://scripts/sim/entity_registry.gd")
+const SimAttackCommandScript := preload("res://scripts/sim/commands/attack_command.gd")
+const SimStopCommandScript := preload("res://scripts/sim/commands/stop_command.gd")
+const LegacyRulesFixture := preload("res://tests/support/legacy_rules_fixture.gd")
+const Doubles := preload("res://tests/combat/support/combat_doubles.gd")
+const CombatTurretScript := preload("res://scripts/combat/combat_turret.gd")
+const UnitScene := preload("res://scenes/units/unit.tscn")
+const ORKobraModelScene := preload(
+	"res://assets/converted/models/OR_Kobra_H0/OR_Kobra_H0.scn"
+)
 
 var _assertions := 0
 var _failures := 0
 var _current_case := ""
 var _completion_token := 1000
+
+
+class OrderedEnemy extends Doubles.PhysicsCombatTarget:
+	var entity_id := 0
 
 
 class FakeUnit extends Node3D:
@@ -364,6 +377,8 @@ func _initialize() -> void:
 	_run_case("D toggles deploy and undeploy", _test_deploy_key_toggles.bind(local_player))
 	_run_case("a repeated left-click on a deployed unit requests undeploy", _test_repeated_click_undeploy.bind(local_player))
 	_run_case("a deployed unit rejects move orders with a generic status", _test_deployed_unit_move_rejected.bind(local_player))
+	_run_case("a scheduled Kobra order tracks through the close wedge and stops on S",
+		_test_scheduled_kobra_tracking.bind(local_player))
 	players.reset_for_match()
 	if _failures > 0:
 		printerr("UnitCommandController tests: %d failures after %d assertions" % [_failures, _assertions])
@@ -1851,6 +1866,174 @@ func _test_deployed_unit_move_rejected(token: int, local_player) -> int:
 
 	commands.queue_free()
 	unit.queue_free()
+	return token
+
+
+func _test_scheduled_kobra_tracking(token: int, _local_player) -> int:
+	LegacyRulesFixture.install(root)
+	var pump := CommandPumpScript.new()
+	pump.install_match_lookup_stub(root)
+	var commands := FakeUnitCommandController.new()
+	commands.setup(
+		null, null, null, null, null, null, [], pump.turn_scheduler(),
+		Callable(pump, "next_orderable_tick")
+	)
+	var statuses: Array[String] = []
+	commands.status_changed.connect(func(status: String) -> void: statuses.append(status))
+	root.add_child(commands)
+	var kobra = UnitScene.instantiate()
+	kobra.config_id = &"ORKobra"
+	kobra.owner_player_id = 1
+	root.add_child(kobra)
+	kobra.replace_visual_scene(ORKobraModelScene)
+	_expect(kobra.entity_id > 0 and kobra.deploy(),
+		"the real Kobra must register before a scheduled order")
+	kobra.finish_deployment(true)
+	var turret = kobra.combat()._active_turrets()[0]
+	turret.idle_scan(0.0)
+	var next_scan_cycle: int = turret._idle_scan_next_cycle
+	var scan_draws: int = turret._idle_scan_rng.draw_count
+	_expect(next_scan_cycle > 0 and scan_draws > 0,
+		"the no-order positive control must start a keyed scan interval")
+	var emission: Dictionary = turret.peek_emission()
+	var forward: Vector3 = emission["direction"]
+	forward.y = 0.0
+	forward = forward.normalized()
+	var near_point: Vector3 = kobra.combat_range_origin() \
+		+ forward.rotated(Vector3.UP, deg_to_rad(15.0)) * 2.5
+	var enemy := OrderedEnemy.new(near_point, 0.1)
+	enemy.name = "NearEnemy"
+	enemy.owner_player_id = 2
+	root.add_child(enemy)
+	enemy.add_to_group(&"units")
+	enemy.entity_id = pump.register(enemy, SimEntityRegistryScript.Kind.UNIT)
+	_expect(enemy.entity_id > 0 and kobra.can_attack(enemy) \
+		and turret.target_range(enemy) == CombatTurretScript.TargetRange.TOO_CLOSE,
+		"the registered close target must be attackable but unalignable")
+	commands._set_selection([kobra])
+	commands.raycast_hits.append({"collider": enemy})
+	_expect(commands._command_cursor_at(Vector2.ZERO) == CursorManagerScript.CursorType.ATTACK,
+		"the close direct target must show the Attack cursor")
+	var shots: Array = []
+	kobra.weapon_fired.connect(func(projectiles: Array, _target: Variant, _index: int) -> void:
+		shots.append_array(projectiles)
+	)
+	var order := SimAttackCommandScript.new()
+	order.player_id = 1
+	order.entity_ids = PackedInt32Array([kobra.entity_id])
+	order.target_entity_id = enemy.entity_id
+	order.target = near_point
+	pump.bus().submit_at(order, pump.next_orderable_tick())
+	_expect(not kobra.has_attack_order(),
+		"the attack click must not act before its scheduled tick")
+	pump.pump(commands)
+	_expect(kobra.has_attack_order() and kobra.combat().attack_order_target() == enemy,
+		"the scheduled command must retain the live target")
+	_expect(not statuses.is_empty() and statuses.back() == "Attacking NearEnemy",
+		"the scheduled direct order must publish the target's Attack status")
+	var initial_root: Vector3 = kobra.simulation_position()
+	for tick in 100:
+		kobra.sim_tick()
+		kobra.sim_tick_combat()
+		kobra._process(0.04)
+	_expect(kobra.has_attack_order() and shots.is_empty() and kobra.is_deployed() \
+		and kobra.simulation_position().distance_to(initial_root) < 0.0001,
+		"the close order must hold without shooting, moving or undeploying")
+	_expect(turret._idle_scan_next_cycle == next_scan_cycle \
+		and turret._idle_scan_rng.draw_count == scan_draws,
+		"the selected direct-order gun must make no idle-scan cycle or draw")
+	var current: Vector3 = turret.peek_emission()["direction"]
+	var bearing: Vector3 = enemy.combat_aim_position() - turret._aim_origin()
+	_expect(absf(rad_to_deg(angle_difference(
+		atan2(current.x, current.z), atan2(bearing.x, bearing.z)
+	))) <= rad_to_deg(turret._acceptable_yaw()),
+		"the selected gun must hold the close target's world bearing")
+	enemy.global_position = kobra.combat_range_origin() \
+		+ forward.rotated(Vector3.UP, deg_to_rad(15.0)) * 3.2
+	for tick in 40:
+		kobra.sim_tick()
+		kobra.sim_tick_combat()
+		if not shots.is_empty():
+			break
+	_expect(not shots.is_empty(),
+		"the tracked Kobra must eventually fire after the target leaves the wedge")
+	var far_point: Vector3 = kobra.combat_range_origin() \
+		+ forward.rotated(Vector3.UP, deg_to_rad(40.0)) * 1.5
+	var replacement := OrderedEnemy.new(far_point, 0.1)
+	replacement.name = "FarEnemy"
+	replacement.owner_player_id = 2
+	root.add_child(replacement)
+	replacement.entity_id = pump.register(replacement, SimEntityRegistryScript.Kind.UNIT)
+	var replace_order := SimAttackCommandScript.new()
+	replace_order.player_id = 1
+	replace_order.entity_ids = PackedInt32Array([kobra.entity_id])
+	replace_order.target_entity_id = replacement.entity_id
+	replace_order.target = far_point
+	pump.bus().submit_at(replace_order, pump.next_orderable_tick())
+	_expect(kobra.combat().attack_order_target() == enemy,
+		"replacement must wait for its scheduled tick")
+	pump.pump(commands)
+	_expect(kobra.combat().attack_order_target() == replacement \
+		and turret.target_range(replacement) == CombatTurretScript.TargetRange.TOO_FAR,
+		"replacement must retarget the selected gun onto the far bearing")
+	turret.reset_aim()
+	kobra.sim_tick()
+	kobra.sim_tick_combat()
+	_expect(absf(rad_to_deg(turret.current_yaw)) >= 3.15 \
+		and absf(rad_to_deg(turret.current_yaw)) <= 3.25,
+		"the first far tracking tick must make exactly one 3.2-degree servo step")
+	for tick in 100:
+		kobra.sim_tick()
+		kobra.sim_tick_combat()
+	var far_direction: Vector3 = turret.peek_emission()["direction"]
+	var far_bearing: Vector3 = replacement.combat_aim_position() - turret._aim_origin()
+	_expect(absf(rad_to_deg(angle_difference(
+		atan2(far_direction.x, far_direction.z), atan2(far_bearing.x, far_bearing.z)
+	))) <= rad_to_deg(turret._acceptable_yaw()) \
+		and turret._idle_scan_next_cycle == next_scan_cycle,
+		"the far direct order must track world heading without scanning")
+	var radial: Vector3 = forward.rotated(Vector3.UP, deg_to_rad(20.0))
+	var lateral: Vector3 = radial.rotated(Vector3.UP, PI * 0.5)
+	replacement.global_position = kobra.combat_range_origin() + radial * 1.3
+	for settle_tick in 100:
+		kobra.sim_tick()
+		kobra.sim_tick_combat()
+	var worst_walk_error := 0.0
+	for tick in 300:
+		var phase := tick % 40
+		var step: float = float(phase if phase <= 20 else 40 - phase)
+		replacement.global_position = kobra.combat_range_origin() \
+			+ radial * (1.3 + 0.02 * step) + lateral * (0.01 * step)
+		kobra.sim_tick()
+		kobra.sim_tick_combat()
+		var heading: Vector3 = turret.peek_emission()["direction"]
+		var toward: Vector3 = replacement.combat_aim_position() - turret._aim_origin()
+		worst_walk_error = maxf(worst_walk_error, absf(rad_to_deg(angle_difference(
+			atan2(heading.x, heading.z), atan2(toward.x, toward.z)
+		))))
+	_expect(worst_walk_error <= 2.0,
+		"the moving near target must stay within two degrees of its current bearing (%.2f)" \
+			% worst_walk_error)
+	var stop := SimStopCommandScript.new()
+	stop.player_id = 1
+	stop.entity_ids = PackedInt32Array([kobra.entity_id])
+	pump.bus().submit_at(stop, pump.next_orderable_tick())
+	_expect(kobra.has_attack_order(), "S must also wait for its scheduled tick")
+	pump.pump(commands)
+	_expect(not kobra.has_attack_order(), "S must clear the direct attack order")
+	kobra.sim_tick()
+	kobra.sim_tick_combat()
+	_expect(turret._idle_scan_next_cycle == next_scan_cycle + 1 \
+		and turret._idle_scan_rng.draw_count == scan_draws + 1,
+		"the first post-S auto tick must start one fresh keyed interval")
+	for projectile in shots:
+		if is_instance_valid(projectile):
+			projectile.free()
+	enemy.free()
+	replacement.free()
+	kobra.free()
+	commands.free()
+	pump.uninstall_match_lookup_stub()
 	return token
 
 

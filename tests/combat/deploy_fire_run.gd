@@ -4,6 +4,9 @@ const LegacyRulesFixture := preload("res://tests/support/legacy_rules_fixture.gd
 const CombatBulletScript := preload("res://scripts/combat/combat_bullet.gd")
 const CombatProjectileScript := preload("res://scripts/combat/combat_projectile.gd")
 const CombatTurretScript := preload("res://scripts/combat/combat_turret.gd")
+const CombatTargetAcquisitionScript := preload(
+	"res://scripts/combat/combat_target_acquisition.gd"
+)
 const CombatDeployStrategyScript := preload("res://scripts/units/combat_deploy_strategy.gd")
 const FireRequestScript := preload("res://scripts/combat/fire_request.gd")
 const Doubles := preload("res://tests/combat/support/combat_doubles.gd")
@@ -470,6 +473,18 @@ func _test_kobra_deployed_range_acquisition() -> void:
 	_expect(kobra.deploy(), "Kobra must accept the deploy command")
 	kobra.finish_deployment(true)
 	var turret = kobra.combat()._active_turrets()[0]
+	var hold_player := kobra.visual_root.find_child("AnimationPlayer", true, false) as AnimationPlayer
+	_expect(hold_player != null and hold_player.current_animation == &"Deploy_Gun_Hold",
+		"the range fixture must evaluate the real held clip")
+	if hold_player == null:
+		kobra.free()
+		return
+	hold_player.advance(0.0)
+	kobra.restore_combat_turret_poses()
+	var rendered_hold: Vector3 = turret.visual_peek_emission()["position"]
+	var logical_hold: Vector3 = turret.peek_emission()["position"]
+	_expect(rendered_hold.distance_to(logical_hold) <= 0.02,
+		"rendered and tick-owned held muzzles must agree before the view control")
 	var emission: Dictionary = turret.peek_emission()
 	var forward := Vector3(emission["direction"])
 	forward.y = 0.0
@@ -481,6 +496,135 @@ func _test_kobra_deployed_range_acquisition() -> void:
 	target.position = kobra.global_position + forward * 2.5
 	_expect(turret._pitch_limit_error(target.position) > 0.01,
 		"a ground point under the held muzzle must exceed Kobra pitch limits")
+	for near_distance in [2.3, 2.5, 2.8]:
+		target.position = kobra.combat_range_origin() + forward * near_distance
+		var near_error: float = turret._pitch_limit_error(target.position)
+		var closer: Vector3 = kobra.combat_range_origin() + forward * near_distance * 0.5
+		_expect(near_error > turret._acceptable_pitch(),
+			"the held Kobra must exceed its pitch stop at %.1f" % near_distance)
+		_expect(turret._pitch_limit_error(closer) + 0.0001 >= near_error,
+			"approaching the close wedge must not improve its pitch error")
+		_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_CLOSE,
+			"the deployed Kobra must classify the forward wedge as too close")
+	target.position = kobra.combat_range_origin() + forward * 2.83
+	_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_CLOSE,
+		"the measured forward edge remains close at 2.83 within float tolerance")
+	target.position = kobra.combat_range_origin() + forward * 2.84
+	_expect(turret.target_range(target) == CombatTurretScript.TargetRange.IN_RANGE,
+		"the measured forward edge becomes reachable by 2.84")
+	for angle in [-30.0, 30.0]:
+		target.position = kobra.combat_range_origin() \
+			+ forward.rotated(Vector3.UP, deg_to_rad(angle)) * 2.6
+		_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_CLOSE,
+			"the forward wedge must narrow at thirty degrees")
+	for angle in [-60.0, 60.0]:
+		target.position = kobra.combat_range_origin() \
+			+ forward.rotated(Vector3.UP, deg_to_rad(angle)) * 2.6
+		_expect(turret.target_range(target) != CombatTurretScript.TargetRange.TOO_CLOSE,
+			"the close wedge must disappear by sixty degrees")
+	for far_distance in [1.0, 2.2]:
+		target.position = kobra.combat_range_origin() + forward * far_distance
+		_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_FAR,
+			"the earlier improving-pitch region must remain too far")
+	var stored_root: Vector3 = kobra.combat_range_origin()
+	var old_view_rotation: Vector3 = kobra.visual_root.rotation
+	kobra.visual_root.rotation.x -= deg_to_rad(3.0)
+	var tilted_muzzle: Vector3 = turret.visual_peek_emission()["position"]
+	_expect(tilted_muzzle.distance_to(rendered_hold) > 0.02,
+		"the same-frame view tilt must actually move the rendered muzzle")
+	_expect(turret.peek_emission()["position"] == logical_hold \
+		and kobra.combat_range_origin() == stored_root,
+		"view tilt must not move the tick-owned muzzle or root")
+	for near_distance in [2.3, 2.5, 2.8]:
+		target.position = stored_root + forward * near_distance
+		_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_CLOSE,
+			"view tilt must not change the close-wedge verdict")
+	kobra.visual_root.rotation = old_view_rotation
+	var original_config: Resource = turret.config
+	var other_pitch_config: Resource = original_config.duplicate(true)
+	other_pitch_config.config_id = &"AP14PitchLimitedControl"
+	turret.config = other_pitch_config
+	target.position = stored_root + forward * 2.5
+	_expect(turret.target_range(target) == CombatTurretScript.TargetRange.IN_RANGE,
+		"the same pitch-limited geometry must retain the non-Kobra fall-through")
+	turret.config = original_config
+	_expect(turret.target_range(target) == CombatTurretScript.TargetRange.TOO_CLOSE,
+		"restoring the deployed Kobra identity must restore its close verdict")
+	var side_point: Vector3 = kobra.combat_range_origin() \
+		+ forward.rotated(Vector3.UP, deg_to_rad(40.0)) * 1.5
+	var prepared_yaw: float = turret.ordered_tracking_yaw(side_point)
+	_expect(not is_inf(prepared_yaw) and not is_nan(prepared_yaw),
+		"a side target inside Kobra's sector must prepare a tracking yaw")
+	var initial_yaw: float = turret.current_yaw
+	turret.track_ordered_yaw(INF, 0.04)
+	_expect(is_equal_approx(turret.current_yaw, initial_yaw),
+		"a nonfinite tracking yaw must leave a bound gun alone")
+	var saved_geometry: RefCounted = turret._unit_geometry
+	turret._unit_geometry = null
+	_expect(is_inf(turret.ordered_tracking_yaw(side_point)),
+		"missing tick geometry must refuse tracking preparation")
+	turret.track_ordered_yaw(prepared_yaw, 0.04)
+	_expect(is_equal_approx(turret.current_yaw, initial_yaw),
+		"missing tick geometry must refuse a previously prepared yaw")
+	turret._unit_geometry = saved_geometry
+	_expect(is_equal_approx(turret.ordered_tracking_yaw(side_point), prepared_yaw),
+		"restored tick geometry must reproduce the same prepared yaw")
+	turret.track_ordered_yaw(prepared_yaw, 0.04)
+	_expect(absf(rad_to_deg(turret.current_yaw)) >= 3.15 \
+		and absf(rad_to_deg(turret.current_yaw)) <= 3.25,
+		"the ordered yaw servo must make exactly one authored step")
+	var near_candidate := Doubles.PhysicsCombatTarget.new(
+		kobra.combat_range_origin() + forward * 2.5, 0.1
+	)
+	var far_candidate := Doubles.PhysicsCombatTarget.new(
+		kobra.combat_range_origin() + forward * 3.0, 0.1
+	)
+	root.add_child(near_candidate)
+	root.add_child(far_candidate)
+	near_candidate.add_to_group(&"sim_units")
+	far_candidate.add_to_group(&"sim_units")
+	_expect(turret.can_target(near_candidate) and turret.can_target(far_candidate),
+		"both automatic candidates must be type-compatible")
+	_expect(turret.target_range(near_candidate) == CombatTurretScript.TargetRange.TOO_CLOSE \
+		and turret.target_range(far_candidate) == CombatTurretScript.TargetRange.IN_RANGE,
+		"only the reachable candidate may pass automatic range classification")
+	var acquisition = CombatTargetAcquisitionScript.new()
+	acquisition.configure(kobra)
+	_expect(acquisition.target_for(turret) == far_candidate,
+		"automatic acquisition must skip the nearer Kobra wedge target")
+	acquisition.clear()
+	far_candidate.remove_from_group(&"sim_units")
+	_expect(acquisition.target_for(turret) == null,
+		"a wedge-only automatic search must return no target")
+	acquisition.clear()
+	near_candidate.remove_from_group(&"sim_units")
+	far_candidate.add_to_group(&"sim_units")
+	_expect(acquisition.target_for(turret) == far_candidate,
+		"a reachable-only automatic search must find its target")
+	acquisition.dispose()
+	near_candidate.free()
+	far_candidate.free()
+	for near_distance in [2.3, 2.5, 2.8]:
+		target.position = kobra.combat_range_origin() + forward * near_distance
+		turret.reset_aim()
+		var aimed_near := false
+		for aim_step in 100:
+			aimed_near = turret.aim_at(target.position, 1.0 / 20.0)
+			if aimed_near:
+				break
+		_expect(not aimed_near,
+			"the held Kobra must fail 100 aim steps inside the forward wedge")
+	for reachable_distance in [2.9, 3.0, 4.0]:
+		target.position = kobra.combat_range_origin() + forward * reachable_distance
+		turret.reset_aim()
+		var aimed_reachable := false
+		for aim_step in 100:
+			aimed_reachable = turret.aim_at(target.position, 1.0 / 20.0)
+			if aimed_reachable:
+				break
+		_expect(turret.target_range(target) == CombatTurretScript.TargetRange.IN_RANGE \
+			and aimed_reachable,
+			"the held Kobra must classify and align at %.1f" % reachable_distance)
 	for distance_tenths in range(29, 321):
 		var distance := float(distance_tenths) * 0.1
 		target.position = kobra.global_position + forward * distance

@@ -319,6 +319,8 @@ func _advance_attack_order(delta: float) -> void:
 		cancel_attack_order()
 		_owner.stop_at_current_position()
 		return
+	# Future fog visibility checks for a direct order belong here, before
+	# preparing the tick-owned target point and selecting its tracking weapon.
 	var target_world_position := _combat_target_position(attack_target)
 	if not target_world_position.is_finite():
 		cancel_attack_order()
@@ -334,15 +336,28 @@ func _advance_attack_order(delta: float) -> void:
 		pursuit_turret = primary_turret
 	var in_range_turrets: Array = []
 	var obstructed_turrets: Array = []
+	var tracking_turret = null
+	var tracking_yaw := INF
 	for turret in _active_turrets():
-		if turret.target_range(attack_target) != CombatTurretScript.TargetRange.IN_RANGE:
+		var verdict: int = turret.target_range(attack_target)
+		if verdict != CombatTurretScript.TargetRange.INVALID \
+		and turret.has_independent_yaw() \
+		and (tracking_turret == null \
+		or turret.weapon_index() < tracking_turret.weapon_index()):
+			var candidate_yaw: float = turret.ordered_tracking_yaw(target_world_position)
+			if not is_inf(candidate_yaw) and not is_nan(candidate_yaw):
+				tracking_turret = turret
+				tracking_yaw = candidate_yaw
+		if verdict != CombatTurretScript.TargetRange.IN_RANGE:
 			continue
 		if turret.has_line_of_fire(attack_target, _owner):
 			in_range_turrets.append(turret)
 		else:
 			obstructed_turrets.append(turret)
 	if in_range_turrets.is_empty():
-		_recenter_unengaged_turrets([], delta)
+		if tracking_turret != null:
+			tracking_turret.track_ordered_yaw(tracking_yaw, delta)
+		_recenter_unengaged_turrets([tracking_turret] if tracking_turret != null else [], delta)
 		# A blocked line is solved the same way as a distant target: keep closing
 		# until the cliff shoulder or building no longer covers it. Firing from
 		# here would only damage the obstacle standing in front of the order.
@@ -422,6 +437,7 @@ func _advance_attack_order(delta: float) -> void:
 		var hull_mounted: bool = turret in hull_mounted_turrets
 		var turret_target: Variant = attack_target \
 			if hull_mounted or turret in direct_turrets or turret == hull_turret \
+			or turret == tracking_turret \
 			else _target_acquisition.target_for(turret)
 		var aim_source := AimSource.TURRET
 		if hull_mounted:
@@ -431,8 +447,11 @@ func _advance_attack_order(delta: float) -> void:
 			engaged_turrets.append(turret)
 	_advance_idle_turrets_during_attack_order(
 		engaged_turrets, in_range_turrets, obstructed_turrets,
-		hull_turret == null, pursuing, delta
+		hull_turret == null, pursuing, delta, tracking_turret
 	)
+	if tracking_turret != null and tracking_turret not in engaged_turrets:
+		tracking_turret.track_ordered_yaw(tracking_yaw, delta)
+		engaged_turrets.append(tracking_turret)
 	_recenter_unengaged_turrets(engaged_turrets, delta)
 
 
@@ -446,12 +465,15 @@ func _advance_idle_turrets_during_attack_order(
 		obstructed_turrets: Array,
 		hull_unclaimed: bool,
 		pursuing: bool,
-		delta: float
+		delta: float,
+		tracking_turret
 	) -> void:
 	var may_turn_hull := hull_unclaimed and not pursuing
 	var hull_aim := CombatTargetAcquisitionScript.HullAim.TURN if may_turn_hull \
 		else CombatTargetAcquisitionScript.HullAim.ALIGNED_ONLY
 	for turret in _active_turrets():
+		if turret == tracking_turret:
+			continue
 		if turret in in_range_turrets or turret in obstructed_turrets:
 			continue
 		if pursuing and not weapon_can_fire_while_moving(turret.weapon_index()):

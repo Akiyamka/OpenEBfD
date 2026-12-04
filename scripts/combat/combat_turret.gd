@@ -516,6 +516,47 @@ func aim_at(world_position: Vector3, delta: float, pivot_relative_yaw := false) 
 	return is_aimed_at(world_position)
 
 
+## Prepare the direct-order yaw from one tick-owned emission. Sector admission
+## uses the stored unit root; steering uses this gun's own pivot.
+func ordered_tracking_yaw(world_position: Vector3) -> float:
+	if not is_bound() or _unit_geometry == null or _range_entity == null \
+	or not world_position.is_finite():
+		return INF
+	var emission := peek_emission()
+	if emission.is_empty():
+		return INF
+	var direction: Vector3 = emission["direction"]
+	if is_zero_approx(direction.x) and is_zero_approx(direction.z):
+		return INF
+	var heading := atan2(direction.x, direction.z)
+	var yaw_config := _yaw_config()
+	var to_root := world_position - _range_origin()
+	if not to_root.is_finite() or (is_zero_approx(to_root.x) and is_zero_approx(to_root.z)):
+		return INF
+	if yaw_config != null:
+		var root_yaw := current_yaw + angle_difference(heading, atan2(to_root.x, to_root.z))
+		var root_reach := _clamp_rule_angle(root_yaw, yaw_config, &"minimum_yaw", &"maximum_yaw")
+		if absf(angle_difference(root_yaw, root_reach)) > DEFAULT_ACCEPTABLE_AIM:
+			return INF
+	if yaw_config == null:
+		return current_yaw
+	var to_pivot := world_position - _aim_origin()
+	if not to_pivot.is_finite() or (is_zero_approx(to_pivot.x) and is_zero_approx(to_pivot.z)):
+		return INF
+	var desired := current_yaw + angle_difference(heading, atan2(to_pivot.x, to_pivot.z))
+	return _clamp_rule_angle(desired, yaw_config, &"minimum_yaw", &"maximum_yaw")
+
+
+## The direct-order bearing servo never solves pitch or reads the target again.
+func track_ordered_yaw(yaw: float, delta: float) -> void:
+	if not is_bound() or _unit_geometry == null or is_inf(yaw) or is_nan(yaw) \
+	or not has_independent_yaw():
+		return
+	_idle_scan_active = false
+	current_yaw = _turn_axis(current_yaw, yaw, _yaw_turn_speed(_yaw_config()), delta)
+	_apply_aim_transforms()
+
+
 ## A joint-space yaw step is not always a world-space heading step of the same
 ## size. On a pivot that also carries a steeply elevated barrel (notably the
 ## deployed Kobra), the authored rest basis couples yaw and pitch: one 4-degree
@@ -968,6 +1009,8 @@ func target_range(target_or_position: Variant, aim_offset := Vector3.ZERO) -> in
 			closer_position.z = lerpf(range_origin.z, target_position.z, 0.5)
 			if _pitch_limit_error(closer_position) + 0.0001 < pitch_error:
 				return TargetRange.TOO_FAR
+			if config != null and config.config_id == &"ORKobraDeployedGun":
+				return TargetRange.TOO_CLOSE
 	return TargetRange.IN_RANGE
 
 

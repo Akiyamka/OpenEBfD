@@ -9,6 +9,11 @@ const SimEntityStateScript := preload("res://scripts/sim/entity_state.gd")
 const MatchFixtureScene := preload("res://tests/fixtures/match_fixture.tscn")
 const ATAPCScene := preload("res://scenes/units/atapc.tscn")
 const HKGunTurretScene := preload("res://assets/converted/buildings/HKGunTurret/HKGunTurret.scn")
+const UnitScene := preload("res://scenes/units/unit.tscn")
+const Doubles := preload("res://tests/combat/support/combat_doubles.gd")
+const ATMinotaurusModelScene := preload(
+	"res://assets/converted/models/AT_minotaurus_H0/AT_minotaurus_H0.scn"
+)
 
 class NullCallLogger extends Logger:
 	var errors: Array[String] = []
@@ -44,9 +49,80 @@ func _initialize() -> void:
 	_run_case("standalone construction has no null calls", _test_standalone)
 	_run_case("RNG lookup rejects detached nodes", _test_detached_lookup)
 	_run_case("partial Match uses positive IDs and local seed", _test_partial_match)
+	_run_case("direct-order sector exit starts one fresh keyed scan interval",
+		_test_order_sector_exit)
 	await _run_async_case("real Match unit and building use shared audit", _test_real_match)
 	await _run_async_case("equal-seed Matches ignore Node instance allocation", _test_real_match_pair)
 	_finish("Turret idle RNG tests")
+
+func _test_order_sector_exit() -> void:
+	var outcomes: Array[Dictionary] = []
+	for frame_count in [1, 3]:
+		var unit = UnitScene.instantiate()
+		unit.config_id = &"ATMinotaurus"
+		root.add_child(unit)
+		unit.replace_visual_scene(ATMinotaurusModelScene)
+		unit.turn_rate = 0.0
+		unit.sync_active_turret_weapons()
+		var turret = unit.combat_turrets[0]
+		var rng = SimRngScript.new(54321)
+		turret.set_idle_scan_source(rng, 7)
+		var forward: Vector3 = -unit.global_basis.z
+		forward.y = 0.0
+		forward = forward.normalized()
+		for tick in 5:
+			unit.sim_tick()
+			unit.sim_tick_combat()
+		var first_cycle: int = turret._idle_scan_next_cycle
+		var first_draws: int = rng.draw_count
+		_expect(first_cycle > 0 and first_draws > 0 and turret._idle_scan_active,
+			"the no-order positive control must own an active keyed interval")
+		var target := Doubles.PhysicsCombatTarget.new(
+			unit.combat_range_origin() + forward.rotated(Vector3.UP, deg_to_rad(30.0)) * 60.0
+		)
+		target.owner_player_id = 2
+		root.add_child(target)
+		_expect(unit.command_attack(target) and not is_inf(turret.ordered_tracking_yaw(
+			target.combat_aim_position()
+		)), "the inside-sector direct order must select the real Minotaurus gun")
+		for tick in 20:
+			unit.sim_tick()
+			unit.sim_tick_combat()
+			for frame in frame_count:
+				unit._process(0.04 / float(frame_count))
+		_expect(turret._idle_scan_next_cycle == first_cycle \
+			and rng.draw_count == first_draws and not turret._idle_scan_active,
+			"the selected gun must suspend its old interval without a draw")
+		target.global_position = unit.combat_range_origin() \
+			+ forward.rotated(Vector3.UP, deg_to_rad(70.0)) * 60.0
+		_expect(is_inf(turret.ordered_tracking_yaw(target.combat_aim_position())),
+			"the target must leave the authored sector plus its one-degree tolerance")
+		unit.sim_tick()
+		unit.sim_tick_combat()
+		_expect(turret._idle_scan_next_cycle == first_cycle + 1 \
+			and rng.draw_count == first_draws + 1 and turret._idle_scan_active,
+			"the first sector-exit tick must start one fresh scan cycle and draw")
+		target.global_position = unit.combat_range_origin() \
+			+ forward.rotated(Vector3.UP, deg_to_rad(30.0)) * 60.0
+		unit.sim_tick()
+		unit.sim_tick_combat()
+		_expect(turret._idle_scan_next_cycle == first_cycle + 1 \
+			and rng.draw_count == first_draws + 1 and not turret._idle_scan_active,
+			"reentry must stop scanning without another draw")
+		outcomes.append({
+			"cycle": turret._idle_scan_next_cycle,
+			"draws": rng.draw_count,
+			"signature": rng.draw_signature,
+			"yaw": turret.current_yaw,
+		})
+		target.free()
+		unit.free()
+	_expect(outcomes[0]["cycle"] == outcomes[1]["cycle"] \
+		and outcomes[0]["draws"] == outcomes[1]["draws"] \
+		and outcomes[0]["signature"] == outcomes[1]["signature"] \
+		and is_equal_approx(outcomes[0]["yaw"], outcomes[1]["yaw"]),
+		"one versus three render frames must preserve scan audit and logical yaw")
+
 
 func _sample(seed: int, id: int, index: int, cycle: int, draw_index: int) -> int:
 	return SimRngScript._sample(seed, SimRngScript.PURPOSE_TURRET_SCAN, id, index, cycle, draw_index)
